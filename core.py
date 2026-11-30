@@ -1,488 +1,330 @@
-"""Data loading and analytical model functions for td_qnm_fits."""
+"""Data loading, the analytical QNM model and shared numerics for td_qnm_fits.
+
+Conventions: peak frame (t = 0 at the RWZ strain peak); amplitude arrays have shape (2, n+1, ...), axis 0 index 0 =
+co-rotating, 1 = counter-rotating; modes are (l, m, n, sign) tuples, sign -1 giving the mirror mode -conj(omega).
+"""
 
 import json
 import os
 import re
-import warnings
 
 import numpy as np
 import qnm
+from scipy.integrate import quad
 from scipy.signal import savgol_filter
 
-# Late-time cutoff [M, peak frame] for the analytical amplitudes, below every package's frozen tail
+# Late-time cutoff [M, peak frame] of the analytical amplitudes, below every package's frozen tail
 # (ID00 58.7M, ID10 59.5M). RWZ data are not cut here.
 T_END_SAFE = 57.0
 
-# np.trapz became np.trapezoid in numpy 2.0; the sxs/bgp env is on numpy 1.26.
-_trapezoid = getattr(np, "trapezoid", None) or np.trapz
-
-# Packages at integration resolutions N_int = 10k/20k/40k; all share one observer grid.
-_RESOLUTION_ROOT = "QNM_amplitude_packages_v2"
-_VALID_RESOLUTIONS = (10, 20, 40)
-
-
-def _resolve_package_dir(package_dir, resolution=20):
-    """Package path at resolution N_int (thousands); 20 is the default package."""
-    if resolution not in _VALID_RESOLUTIONS:
-        raise ValueError(f"resolution must be one of {_VALID_RESOLUTIONS} "
-                         f"(N_int in thousands), got {resolution!r}")
-    if resolution == 20:
-        return package_dir
-
-    package_dir = str(package_dir).rstrip("/")
-    parent, _, base = package_dir.rpartition("/")
-    base = re.sub(r"_Nint\d+$", "", base)
-    data_root = parent.rpartition("/")[0]
-    prefix = f"{data_root}/" if data_root else ""
-    return f"{prefix}{_RESOLUTION_ROOT}/{base}_Nint{resolution * 1000}"
-
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz   # numpy < 2.0
 
 # Public inputs (in the repository) and private raw waveforms (RWZ, Teukode; gitignored, on request).
 PUBLIC_DATA  = "data_public"
 PRIVATE_DATA = "data_all"
 PACKAGE_ROOT = f"{PUBLIC_DATA}/QNM_amplitude_packages"
+RESOLUTION_ROOT = "QNM_amplitude_packages_v2"   # packages at integration resolutions N_int = 10k/20k/40k
+RESOLUTIONS = (10, 20, 40)
 
 
 def _private_path(path):
-    """Mirror of a ``PUBLIC_DATA`` path under ``PRIVATE_DATA``, where the raw waveforms live."""
+    """Mirror of a ``PUBLIC_DATA`` path under ``PRIVATE_DATA``."""
     return os.path.join(PRIVATE_DATA, os.path.relpath(path, PUBLIC_DATA))
 
 
+def _resolve_package_dir(package_dir, resolution=20):
+    """Package path at resolution N_int (thousands); 20 is the default package. Falls back to the private mirror."""
+    if resolution not in RESOLUTIONS:
+        raise ValueError(f"resolution must be one of {RESOLUTIONS}, got {resolution!r}")
+    if resolution == 20:
+        return package_dir
+    base = re.sub(r"_Nint\d+$", "", os.path.basename(str(package_dir).rstrip("/")))
+    path = os.path.join(PUBLIC_DATA, RESOLUTION_ROOT, f"{base}_Nint{resolution * 1000}")
+    return path if os.path.isdir(path) else _private_path(path)
+
+
 def package_path(dataset):
-    """Path of the amplitude package for ``dataset`` ('ID00'/'ID10')."""
+    """Path of the amplitude package for ``dataset`` ('ID00' quasi-circular, 'ID10' radial infall)."""
     return f"{PACKAGE_ROOT}/qnm_l2_m2_{dataset}_N7"
 
 
 def mode_set(n_max, include_retro=True, ell=2, m=2):
     """[(l, m, n, sign)]: co-rotating n = 0..n_max, then optionally counter-rotating."""
-    signs = (1, -1) if include_retro else (1,)
-    return [(ell, m, n, sign) for sign in signs for n in range(n_max + 1)]
+    return [(ell, m, n, sign) for sign in ((1, -1) if include_retro else (1,)) for n in range(n_max + 1)]
 
 
-def _branch_frequencies(meta, n_max, sign):
-    """QNM frequencies of overtones 0..n_max on one branch."""
-    return qnm_frequencies([(meta["ell"], meta["m"], n, sign) for n in range(n_max + 1)])
+def qnm_frequencies(modes, chif=0.0, Mf=1.0, s=-2):
+    """Complex frequencies of (l, m, n, sign) modes."""
+    out = []
+    for l, m, n, sign in modes:
+        omega = qnm.modes_cache(s=s, l=l, m=m * sign, n=n)(a=chif)[0] / Mf
+        out.append(-np.conj(omega) if sign == -1 else omega)
+    return np.array(out)
 
 
-# Load data
+def _branch_frequencies(n_max, sign, ell=2, m=2):
+    return qnm_frequencies([(ell, m, n, sign) for n in range(n_max + 1)])
 
-def load_package(package_dir, data_type='strain', resolution=20):
-    """Load (meta, amplitude arrays) for a package."""
-    package_dir = _resolve_package_dir(package_dir, resolution)
-    with open(f"{package_dir}/metadata.json") as f:
-        meta = json.load(f)
-
-    data = dict(np.load(f"{package_dir}/amplitudes.npz"))
-
-    if data_type == 'psi4':
-        data["A_22npm"] = convert_analytical_to_psi4(data["A_22npm"],
-                                                      data['tau_minus_rho_plus'],
-                                                      l=meta["ell"], m=meta["m"])
-
-    return meta, data
-
-
-def peak_frame_times(meta):
-    """Key times in the strain-peak frame: t_start, t_end, t_lr, t_bounce (+ t_peak_abs)."""
-    t_peak_abs = meta["coefficient_provenance"]["rwz_h22_peak_tau"]
-    std = meta["stored_time_domain"]
-    return {
-        "t_peak_abs": t_peak_abs,
-        "t_start": std["tau_stored_start"] - t_peak_abs,
-        "t_end":   std["tau_stored_end"]   - t_peak_abs,
-        "t_lr":    std["tau_light_ring"]   - t_peak_abs,
-        "t_bounce": std["tau_bounce"]      - t_peak_abs,
-    }
-
-
-# Table labels: "220" = (2, 2, 0), "2-20" = (2, -2, 0); single-digit l, |m|.
-_MODE_LABEL_RE = re.compile(r"^(\d)(-?\d)(\d+)$")
-
-CONSTANT_TABLE = f"{PUBLIC_DATA}/table_l2m2_late_times_r2.5569_ID00.dat"   # ID10: Aqnm only, n <= 6
-_CONSTANT_COLUMNS = {'constant': 'Aqnm', 'redshift': 'Red0'}
-
-
-def constant_amplitude_scale(kind, meta, n_max):
-    """Factor putting the table on the peak-frame axes, shape (2, n_max + 1).
-
-    A_hat(t) = sqrt(24) [Aqnm e^{-i om t_peak} + Red0 e^{-t_peak/4} e^{t(i om - 1/4)}].
-    """
-    t_peak = meta["coefficient_provenance"]["rwz_h22_peak_tau"]
-    sqrt24 = meta["strain_conversion_factor"]
-
-    if kind == 'redshift':
-        return np.full((2, n_max + 1), sqrt24 * np.exp(-t_peak / 4), dtype=complex)
-
-    factor = np.zeros((2, n_max + 1), dtype=complex)
-    for p, sign in enumerate((1, -1)):
-        factor[p] = sqrt24 * np.exp(-1j * _branch_frequencies(meta, n_max, sign) * t_peak)
-    return factor
-
-
-def constant_table_path(dataset_id="00"):
-    """Late-time constant-amplitude table for package ID ``dataset_id`` ('00' or '10')."""
-    return f"{PUBLIC_DATA}/table_l2m2_late_times_r2.5569_ID{dataset_id}.dat"
-
-
-def load_constant_amplitudes(kind='constant', n_max=None, path=None,
-                              data=None, meta=None, scale=True, data_type='strain'):
-    """Constant ('Aqnm') or redshift ('Red0') table amplitudes, shape (2, n_max + 1); NaN where absent.
-
-    ``path`` defaults to the table for ``meta``'s package ID (ID00 without ``meta``).
-    ``data_type='psi4'`` returns the psi4 amplitudes -omega^2 A (exact for constant A).
-    With ``data`` and ``meta``, returns (t, A(t)) on the package grid, NaN before the bounce.
-    """
-    if path is None:
-        path = constant_table_path(meta["id"] if meta is not None else "00")
-    if kind not in _CONSTANT_COLUMNS:
-        raise ValueError(f"kind must be one of {sorted(_CONSTANT_COLUMNS)}, got {kind!r}")
-    column = _CONSTANT_COLUMNS[kind]
-
-    # Explicit dtype: auto-detection reads '220' as an int, then fails on '2-20'.
-    with open(path) as f:
-        n_columns = len(f.readline().split())
-    table = np.genfromtxt(path, names=True, encoding=None,
-                          dtype=["U8"] + ["f8"] * (n_columns - 1))
-    table = np.atleast_1d(table)
-
-    if f"Real_{column}" not in table.dtype.names:
-        raise ValueError(f"{path} has no '{column}' column "
-                         f"(available: {table.dtype.names})")
-
-    amplitudes = {}
-    for row in table:
-        label = str(row["Mode"])
-        match = _MODE_LABEL_RE.match(label)
-        if match is None:
-            raise ValueError(f"Cannot parse mode label {label!r} in {path}")
-        _, m, n = (int(g) for g in match.groups())
-        p = 0 if m > 0 else 1
-        amplitudes[(p, n)] = complex(row[f"Real_{column}"], row[f"Imaginary_{column}"])
-
-    if n_max is None:
-        n_max = max(n for _, n in amplitudes)
-
-    A_const = np.full((2, n_max + 1), np.nan, dtype=complex)
-    for (p, n), value in amplitudes.items():
-        if n <= n_max:
-            A_const[p, n] = value
-
-    if scale:
-        if meta is None:
-            raise ValueError(
-                "load_constant_amplitudes(scale=True) needs `meta` from "
-                "load_package to build the conversion factor; pass meta=..., "
-                "or scale=False to get the raw table values.")
-        if path != constant_table_path(meta.get("id")):
-            warnings.warn(
-                f"{path} is not the table for ID{meta.get('id')}; "
-                f"the scaling uses this package's t_peak.",
-                RuntimeWarning, stacklevel=2)
-        A_const = A_const * constant_amplitude_scale(kind, meta, n_max)
-
-    if data_type == 'psi4':
-        if kind != 'constant' or meta is None:
-            raise ValueError("data_type='psi4' needs kind='constant' and meta.")
-        for p, sign in enumerate((1, -1)):
-            A_const[p] *= -_branch_frequencies(meta, n_max, sign) ** 2
-    elif data_type != 'strain':
-        raise ValueError(f"data_type must be 'strain' or 'psi4', got {data_type!r}")
-
-    if data is None or meta is None:
-        return A_const
-
-    t_peak_abs = meta["coefficient_provenance"]["rwz_h22_peak_tau"]
-    t = data["tau"] - t_peak_abs
-    t = t[t <= T_END_SAFE]
-    t_bounce = peak_frame_times(meta)["t_bounce"]
-    window = np.where(t >= t_bounce, 1.0, np.nan)
-    A_t = A_const[:, :, None] * window
-    if kind == 'redshift':
-        for p, sign in enumerate((1, -1)):
-            omegas = _branch_frequencies(meta, n_max, sign)
-            A_t[p] *= np.exp(t[None, :] * (1j * omegas[:, None] - 0.25))
-    return t, A_t
-
-
-def _find_peak_after_transient(tau, h, tau_skip_until):
-    """Index of max |h| after ``tau_skip_until``."""
-    i_start = np.argmin(np.abs(tau - tau_skip_until))
-    return np.argmax(np.abs(h[i_start:])) + i_start
-
-
-def load_rwz(package_dir, data_type='strain', meta=None, clip_to_window=True,
-             resolution=20, t_end=None):
-    """Numerical RWZ waveform (t, h22); peak frame and cut to t >= the package start if ``meta`` given.
-
-    The late end is kept (the data run to ~500 M, unlike the analytical T_END_SAFE); pass ``t_end`` to cut it.
-    Read from the ``PRIVATE_DATA`` mirror of ``package_dir``.
-    """
-    package_dir = _resolve_package_dir(package_dir, resolution)
-    path = f"{_private_path(package_dir)}/rwz_reference.dat"
-    raw = np.loadtxt(path, skiprows=1)
-    h22 = raw[:, 4] + 1j * raw[:, 5]
-    if data_type == 'psi4':
-        h22 = _second_time_derivative(h22, raw[:, 0])
-    tau = raw[:, 0]
-    if meta is not None:
-        tau = tau - meta["coefficient_provenance"]["rwz_h22_peak_tau"]
-        if clip_to_window:
-            times = peak_frame_times(meta)
-            mask = tau >= times["t_start"]
-            tau, h22 = tau[mask], h22[mask]
-    if t_end is not None:
-        mask = tau <= t_end
-        tau, h22 = tau[mask], h22[mask]
-    return tau, h22
-
-
-def load_teukode_data(package_dir=PRIVATE_DATA, t_shift=0.0):
-    """Teukode (Kerr, a=0.6921) waveform (t, h22), t = 0 at the strain peak minus ``t_shift``."""
-    path = f"{package_dir}/h_teukHH10_a0.6921_r04.200_nu1.000e-03_l2_m2_hres.dat"
-    raw = np.loadtxt(path, delimiter=',')
-    h22 = raw[:, 1] + 1j * raw[:, 2]
-    tau = raw[:, 0]
-    i_peak = _find_peak_after_transient(tau, h22, tau[0] + 50.0)
-    tau -= tau[i_peak] + t_shift
-    return tau, h22
-
-
-def load_sxs_data(sxs_id, data_type='strain', l=2, m=2, download=False):
-    """SXS (l, m) mode, t = 0 at the strain peak. Returns (t, h, Mf, chif).
-
-    psi4 is d^2h/dt^2 by finite differences, matching the RWZ side.
-    """
-    import sxs
-
-    sim   = sxs.load(sxs_id, download=download)
-    h_obj = sim.strain
-    h22   = h_obj.data[:, h_obj.index(l, m)]
-    t     = h_obj.t.copy()
-
-    meta = sim.metadata
-    Mf   = float(meta["remnant_mass"])
-    chif = float(np.linalg.norm(meta["remnant_dimensionless_spin"]))
-
-    t = t - t[np.argmax(np.abs(h22))]
-
-    if data_type == 'psi4':
-        h22 = _second_time_derivative(h22, t)
-
-    return t, h22, Mf, chif
-
-
-def load_analytical_model(package_dir, data_type='strain', meta=None, data=None,
-                          amplitudes='time_dependent', resolution=20):
-    """Analytical QNM waveform (t, h22) in the peak frame.
-
-    ``amplitudes``: 'time_dependent' (package), or 'constant'/'redshift' (table, from the bounce).
-    """
-    if meta is None or data is None:
-        meta, data = load_package(package_dir, data_type=data_type,
-                                  resolution=resolution)
-
-    if data_type == 'psi4':
-        warnings.warn(
-            "psi4 analytical waveforms are estimated with a Savitzky-Golay "
-            "derivative before summing the QNM modes.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-
-    if amplitudes == 'time_dependent':
-        return get_analytical_model(data, meta, n_max=meta["n_max"])
-
-    if data_type == 'psi4':
-        raise ValueError("Constant-amplitude tables are strain amplitudes; "
-                         "data_type='psi4' is only supported with "
-                         "amplitudes='time_dependent'.")
-
-    n_max = meta["n_max"]
-    t, A_const = load_constant_amplitudes(kind=amplitudes, n_max=n_max,
-                                          data=data, meta=meta)
-    # Peak-frame amplitudes, so each mode is A(t) exp(-i omega t).
-    h22 = np.zeros(len(t), dtype=complex)
-    for p, sign in enumerate((1, -1)):
-        omegas = _branch_frequencies(meta, n_max, sign)
-        h22 = h22 + np.sum(A_const[p] * np.exp(-1j * omegas[:, None] * t), axis=0)
-    return t, h22
-
-
-def load_waveform(package_dir, use_rwz=False, data_type='strain', meta=None, data=None):
-    """Data to fit: RWZ (``use_rwz``) or the analytical reconstruction, as (t, h22)."""
-    if use_rwz:
-        return load_rwz(package_dir, data_type=data_type, meta=meta)
-    return load_analytical_model(package_dir, data_type=data_type, meta=meta, data=data)
-
-
-def _savgol_derivative(y, x, deriv=1, window_length=501, polyorder=3):
-    """Savitzky-Golay derivative of complex sampled data."""
-    y = np.asarray(y)
-    x = np.asarray(x)
-
-    window_length = min(window_length, len(x))
-    if window_length % 2 == 0:
-        window_length -= 1
-    window_length = max(window_length, polyorder + 1)
-    if window_length > len(x):
-        window_length = len(x) if len(x) % 2 == 1 else len(x) - 1
-    if window_length <= polyorder:
-        raise ValueError("window_length must be larger than polyorder")
-
-    delta = float(np.median(np.diff(x)))
-    real = savgol_filter(np.real(y), window_length=window_length, polyorder=polyorder,
-                         deriv=deriv, delta=delta, mode="interp")
-    imag = savgol_filter(np.imag(y), window_length=window_length, polyorder=polyorder,
-                         deriv=deriv, delta=delta, mode="interp")
-    return real + 1j * imag
-
-
-def convert_analytical_to_psi4(A, tau, l=2, m=2):
-    """Strain amplitudes to psi4: A'' - 2i om A' - om^2 A, (2, n+1, N) layout."""
-    amplitude = A.copy()
-    n_max = amplitude.shape[1] - 1
-    for p, sign in enumerate((1, -1)):
-        omegas = qnm_frequencies([(l, m, n, sign) for n in range(n_max + 1)])
-        for n in range(n_max + 1):
-            series = amplitude[p, n, :]
-            A_dot = _savgol_derivative(series, tau, deriv=1)
-            A_doubledot = _savgol_derivative(series, tau, deriv=2)
-            amplitude[p, n, :] = (A_doubledot
-                                 - 2j * omegas[n] * A_dot
-                                 - omegas[n]**2 * series)
-    return amplitude
-
-
-def _second_time_derivative(h, t):
-    """d^2h/dt^2 by repeated np.gradient (strain to psi4)."""
-    dh_dt = np.gradient(h, t, edge_order=2)
-    return np.gradient(dh_dt, t, edge_order=2)
-
-
-# Stationary excitation coefficients for the Kerr (a = 0.6921) Teukode comparison (fig. 7)
-
-# Della Rocca, Pezzella, Berti, Gualtieri & Maselli, arXiv:2512.07959: critical plunge from the ISCO.
-# Digitised from the paper's vector figures (dev_scripts/della_rocca_excitation/):
-#   EXC_C22N   C_22n / m_p at a = 0.6921, n = 0, 1, 2 (prograde), from their Fig. 3; matches Table I to 4 s.f.
-#   EXC_U_LR   light-ring retarded time in the u = t - r* the C_22n multiply: their Fig. 2 mode sums
-#              are k sum_n C_22n e^{-i w_n u} with one real k (0.332) and u_LR = -5.18 M.
-#   EXC_DELTA  offset placing their light ring at Teukode t = -EXC_DELTA (TEUK_T_SHIFT = 6 frame), from
-#              matching the Teukode h22 to their full waveform (Fig. 2); +/- EXC_DELTA_ERR across windows.
-EXC_C22N      = np.array([-0.0601 - 0.6883j, -0.2336 + 0.3538j, 0.1624 - 0.2003j])
-EXC_U_LR      = -5.18
-EXC_DELTA     = -7.58
-EXC_DELTA_ERR = 0.3
-
-
-def excitation_amplitudes(chif, Mf=1.0, delta=EXC_DELTA):
-    """Decay-corrected |C_n| / |C_0| at Teukode t = 0 for n = 0, 1, 2 (prograde), from EXC_C22N.
-
-    h = sum_n C_n e^{-i w_n u} with u = t + EXC_U_LR + delta, so each amplitude at t = 0 is
-    |C_n| e^{Im(w_n) (EXC_U_LR + delta)}; dividing by n = 0 matches the (2,2,0,+) = 1 normalisation.
-    """
-    omega = qnm_frequencies([(2, 2, n, 1) for n in range(len(EXC_C22N))], chif, Mf)
-    u0 = EXC_U_LR + delta
-    return np.abs(EXC_C22N / EXC_C22N[0]) * np.exp((omega.imag - omega[0].imag) * u0)
-
-
-# General functions
 
 def mismatch(times, wf1, wf2):
     """Mismatch (qnmfits definition); lists of waveforms are summed over channels."""
-    if isinstance(wf1, (list, tuple)):
-        num   = np.real(sum(_trapezoid(w1 * np.conj(w2), x=times)
-                            for w1, w2 in zip(wf1, wf2)))
-        denom = np.sqrt(sum(_trapezoid(np.real(w1 * np.conj(w1)), x=times) for w1 in wf1)
-                        * sum(_trapezoid(np.real(w2 * np.conj(w2)), x=times) for w2 in wf2))
-    else:
-        num   = np.real(_trapezoid(wf1 * np.conj(wf2), x=times))
-        denom = np.sqrt(_trapezoid(np.real(wf1 * np.conj(wf1)), x=times)
-                        * _trapezoid(np.real(wf2 * np.conj(wf2)), x=times))
-    return 1.0 - num / denom
+    wf1, wf2 = (list(w) if isinstance(w, (list, tuple)) else [w] for w in (wf1, wf2))
+    inner = lambda a, b: sum(np.real(_trapezoid(x * np.conj(y), x=times)) for x, y in zip(a, b))
+    return 1.0 - inner(wf1, wf2) / np.sqrt(inner(wf1, wf1) * inner(wf2, wf2))
 
 
-# Get analytical predictions
+# ── Analytical amplitude packages ─────────────────────────────────────────────
 
-def qnm_frequencies(modes, chif=0.0, Mf=1.0, s=-2):
-    """Frequencies of (l, m, n, sign) modes; sign -1 gives the mirror mode -conj(omega)."""
-    frequencies = []
-    for l, m, n, sign in modes:
-        ks = qnm.modes_cache(s=s, l=l, m=m * sign, n=n)
-        omega = ks(a=chif)[0] / Mf
-        if sign == -1:
-            omega = -np.conj(omega)
-        frequencies.append(omega)
-    return np.array(frequencies)
-
-
-# Arrays of shape (2, n+1, N): axis 0 index 0 = co-rotating, 1 = counter-rotating.
+def load_package(package_dir, data_type="strain", resolution=20):
+    """(meta, amplitude arrays) of a package; ``data_type='psi4'`` converts the amplitudes."""
+    package_dir = _resolve_package_dir(package_dir, resolution)
+    with open(f"{package_dir}/metadata.json") as f:
+        meta = json.load(f)
+    data = dict(np.load(f"{package_dir}/amplitudes.npz"))
+    if data_type == "psi4":
+        data["A_22npm"] = convert_analytical_to_psi4(data["A_22npm"], data["tau_minus_rho_plus"])
+    return meta, data
 
 
-def get_analytical_amplitude(data, meta, n_max=0, signs=(1, -1)):
-    """Analytical amplitudes (t, A) in the peak frame, phased to match normalize_amplitudes."""
-    t_peak_abs  = meta["coefficient_provenance"]["rwz_h22_peak_tau"]
-    phase_shift = meta["phase_time_shift"]
-    t = data["tau"] - t_peak_abs
-    A_array = data["A_22npm"].copy()
-    for sign in signs:
-        p = 0 if sign == 1 else 1
-        omegas = _branch_frequencies(meta, n_max, sign)
-        A_array[p, :n_max + 1] *= np.exp(-1j * omegas * (t_peak_abs - phase_shift))[:, None]
+def _t_peak(meta):
+    return meta["coefficient_provenance"]["rwz_h22_peak_tau"]
+
+
+R_BOUNCE = 2.5569   # [M] bounce radius, tortoise x(r) = 0
+
+
+def plunge_energy_momentum(meta):
+    """(E, L): radial infall from rest, or the ISCO geodesic plunge (the radiation-reacted quasi-circular run has
+    E = 0.94220, L = 3.45697 at r_B, which moves t_stable by only -0.006 M)."""
+    if meta["coefficient_provenance"]["eccentricity"] == 1.0:
+        return 1.0, 0.0
+    return np.sqrt(8 / 9), 2 * np.sqrt(3)
+
+
+def stable_minus_bounce(E, L, r_bounce=R_BOUNCE):
+    """u_S - u_B (Kuntz, arXiv:2611.05472, Eq. 12): delay after the bounce until constant amplitudes converge."""
+    R = lambda r: E**2 - (1 - 2 / r) * (1 + L**2 / r**2)
+    return quad(lambda r: (1 + L**2 / r**2) / (np.sqrt(R(r)) * (E + np.sqrt(R(r)))), 0, r_bounce, limit=200)[0]
+
+
+def peak_frame_times(meta):
+    """Key times in the peak frame: t_start, t_end, t_peak (= 0), t_lr, t_bounce, t_stable (Kuntz's u_S)."""
+    std = meta["stored_time_domain"]
+    t_bounce = std["tau_bounce"] - _t_peak(meta)
+    return {
+        "t_start":  std["tau_stored_start"] - _t_peak(meta),
+        "t_end":    std["tau_stored_end"] - _t_peak(meta),
+        "t_peak":   0.0,
+        "t_lr":     std["tau_light_ring"] - _t_peak(meta),
+        "t_bounce": t_bounce,
+        "t_stable": t_bounce + stable_minus_bounce(*plunge_energy_momentum(meta)),
+    }
+
+
+def get_analytical_amplitude(data, meta, n_max=0):
+    """Analytical amplitudes (t, A) in the peak frame, phased to match fitting.normalize_amplitudes."""
+    t = data["tau"] - _t_peak(meta)
+    A = data["A_22npm"][:, :n_max + 1].copy()
+    for p, sign in enumerate((1, -1)):
+        A[p] *= np.exp(-1j * _branch_frequencies(n_max, sign) * (_t_peak(meta) - meta["phase_time_shift"]))[:, None]
     mask = t <= T_END_SAFE
-    return t[mask], A_array[:, :, mask]
+    return t[mask], A[:, :, mask]
 
 
-def get_analytical_h22np(data, meta, n_max=0, signs=(1, -1)):
-    """Per-mode analytical waveforms (t, h_modes) in the peak frame."""
-    if n_max is None:
-        n_max = meta["n_max"]
-    t_peak_abs  = meta["coefficient_provenance"]["rwz_h22_peak_tau"]
-    tau_mrp = data["tau_minus_rho_plus"]
-    t = data["tau"] - t_peak_abs
-    h_modes = np.zeros((2, n_max + 1, len(t)), dtype=complex)
-    for sign in signs:
-        p = 0 if sign == 1 else 1
-        omegas = _branch_frequencies(meta, n_max, sign)
-        h_modes[p] = data["A_22npm"][p, :n_max + 1] * np.exp(-1j * omegas[:, None] * tau_mrp)
+def get_analytical_h22np(data, meta, n_max=None):
+    """Per-mode analytical waveforms (t, h_modes), shape (2, n_max + 1, N), in the peak frame."""
+    n_max = meta["n_max"] if n_max is None else n_max
+    t = data["tau"] - _t_peak(meta)
+    h = np.array([data["A_22npm"][p, :n_max + 1]
+                  * np.exp(-1j * _branch_frequencies(n_max, sign)[:, None] * data["tau_minus_rho_plus"])
+                  for p, sign in enumerate((1, -1))])
     mask = t <= T_END_SAFE
-    return t[mask], h_modes[:, :, mask]
+    return t[mask], h[:, :, mask]
 
 
-def get_analytical_model(data, meta, n_max=None, signs=(1, -1)):
-    """h22 = sum over modes of A(tau) exp(-i omega tau_-); returns (t, h22)."""
-    t, h_modes = get_analytical_h22np(data, meta, n_max=n_max, signs=signs)
-    return t, h_modes.sum(axis=(0, 1))
+def analytical_waveform(meta, data, amplitudes="time_dependent"):
+    """Analytical h22 (t, h) with the package's time-dependent amplitudes, or the table's 'constant' or 'redshift'
+    amplitudes (from the bounce on)."""
+    if amplitudes == "time_dependent":
+        t, h = get_analytical_h22np(data, meta)
+        return t, h.sum(axis=(0, 1))
+    t, A = constant_amplitude_series(meta, data, meta["n_max"], amplitudes)
+    h = sum((A[p] * np.exp(-1j * _branch_frequencies(meta["n_max"], sign)[:, None] * t)).sum(axis=0)
+            for p, sign in enumerate((1, -1)))
+    return t, h
 
 
-def analytical_constant_amplitude_mismatch_sweep(t, data, t0_array, amp_data, meta,
-                                                 modes, T):
-    """Mismatch vs t0 of the analytical model with amplitudes frozen at A(t0)."""
-    t_peak_abs  = meta["coefficient_provenance"]["rwz_h22_peak_tau"]
-    phase_shift = meta["phase_time_shift"]
-    frequencies = qnm_frequencies(modes)
+# ── Late-time constant-amplitude tables ───────────────────────────────────────
 
-    t_ana   = amp_data["tau"] - t_peak_abs
-    A       = amp_data["A_22npm"]
-    tau_minus = t + t_peak_abs - phase_shift
+_MODE_LABEL_RE = re.compile(r"^(\d)(-?\d)(\d+)$")   # "220" = (2, 2, 0), "2-20" = (2, -2, 0)
+_TABLE_COLUMNS = {"constant": "Aqnm", "redshift": "Red0"}
 
-    phases, A_at_t0 = {}, {}
-    for (_, _, n, sign), omega in zip(modes, frequencies):
-        p = 0 if sign == 1 else 1
-        phases[(p, n)] = np.exp(-1j * omega * tau_minus)
-        A_at_t0[(p, n)] = (np.interp(t0_array, t_ana, A[p, n, :].real)
-                           + 1j * np.interp(t0_array, t_ana, A[p, n, :].imag))
 
-    mm = np.empty(len(t0_array))
+def constant_table_path(meta):
+    """Late-time table for ``meta``'s package (ID10 has Aqnm only, n <= 6)."""
+    return f"{PUBLIC_DATA}/table_l2m2_late_times_r2.5569_ID{meta['id']}.dat"
+
+
+def load_constant_amplitudes(meta, n_max, kind="constant", data_type="strain"):
+    """Table amplitudes on the peak-frame axes, shape (2, n_max + 1); NaN where absent.
+
+    A_hat(t) = sqrt(24) [Aqnm e^{-i om t_peak} + Red0 e^{-t_peak/4} e^{t(i om - 1/4)}]; 'redshift' returns the
+    Red0 coefficient of e^{t(i om - 1/4)}. ``data_type='psi4'`` gives -omega^2 A (constant amplitudes only).
+    """
+    path = constant_table_path(meta)
+    with open(path) as f:
+        n_cols = len(f.readline().split())
+    table = np.atleast_1d(np.genfromtxt(path, names=True, encoding=None, dtype=["U8"] + ["f8"] * (n_cols - 1)))
+    column = _TABLE_COLUMNS[kind]
+    if f"Real_{column}" not in table.dtype.names:
+        raise ValueError(f"{path} has no '{column}' column")
+
+    A = np.full((2, n_max + 1), np.nan, dtype=complex)
+    for row in table:
+        _, m, n = (int(g) for g in _MODE_LABEL_RE.match(str(row["Mode"])).groups())
+        if n <= n_max:
+            A[0 if m > 0 else 1, n] = complex(row[f"Real_{column}"], row[f"Imaginary_{column}"])
+
+    t_peak, sqrt24 = _t_peak(meta), meta["strain_conversion_factor"]
+    for p, sign in enumerate((1, -1)):
+        omegas = _branch_frequencies(n_max, sign)
+        A[p] *= sqrt24 * (np.exp(-t_peak / 4) if kind == "redshift" else np.exp(-1j * omegas * t_peak))
+        if data_type == "psi4":
+            if kind != "constant":
+                raise ValueError("psi4 table amplitudes are only defined for kind='constant'")
+            A[p] *= -omegas ** 2
+    return A
+
+
+def constant_amplitude_series(meta, data, n_max, kind="constant"):
+    """(t, A(t)) of the table amplitudes on the package grid, NaN before the bounce (0 for overtones the table
+    lacks); 'redshift' includes its e^{t(i om - 1/4)} factor."""
+    t = data["tau"] - _t_peak(meta)
+    t = t[t <= T_END_SAFE]
+    # Overtones absent from the table contribute nothing; everything is NaN before the bounce.
+    A = (np.nan_to_num(load_constant_amplitudes(meta, n_max, kind))[:, :, None]
+         * np.where(t >= peak_frame_times(meta)["t_bounce"], 1.0, np.nan))
+    if kind == "redshift":
+        for p, sign in enumerate((1, -1)):
+            A[p] = A[p] * np.exp(t * (1j * _branch_frequencies(n_max, sign)[:, None] - 0.25))
+    return t, A
+
+
+# ── Numerical waveforms ───────────────────────────────────────────────────────
+
+def load_rwz(package_dir, data_type="strain", meta=None, t_end=None):
+    """Numerical RWZ waveform (t, h22) from the private mirror of ``package_dir``; peak frame and cut to
+    t >= the package start if ``meta`` is given. The data run to ~500 M; ``t_end`` cuts them."""
+    raw = np.loadtxt(f"{_private_path(package_dir)}/rwz_reference.dat", skiprows=1)
+    t, h = raw[:, 0], raw[:, 4] + 1j * raw[:, 5]
+    if data_type == "psi4":
+        h = second_time_derivative(h, t)
+    if meta is not None:
+        t = t - _t_peak(meta)
+        keep = t >= peak_frame_times(meta)["t_start"]
+        t, h = t[keep], h[keep]
+    if t_end is not None:
+        keep = t <= t_end
+        t, h = t[keep], h[keep]
+    return t, h
+
+
+def load_teukode_data(package_dir=PRIVATE_DATA, t_shift=0.0):
+    """Teukode (Kerr, a = 0.6921) waveform (t, h22), t = 0 at the strain peak minus ``t_shift``.
+
+    The early transient (first 50 M) is skipped when locating the peak.
+    """
+    raw = np.loadtxt(f"{package_dir}/h_teukHH10_a0.6921_r04.200_nu1.000e-03_l2_m2_hres.dat", delimiter=",")
+    t, h = raw[:, 0], raw[:, 1] + 1j * raw[:, 2]
+    i0 = np.argmin(np.abs(t - (t[0] + 50.0)))
+    return t - t[i0 + np.argmax(np.abs(h[i0:]))] - t_shift, h
+
+
+def load_sxs_data(sxs_id, data_type="strain", l=2, m=2, download=False):
+    """SXS (l, m) mode with t = 0 at its strain peak: (t, h, Mf, chif). psi4 = d^2h/dt^2 (as for RWZ)."""
+    import sxs
+
+    sim = sxs.load(sxs_id, download=download)
+    h = sim.strain.data[:, sim.strain.index(l, m)]
+    t = sim.strain.t - sim.strain.t[np.argmax(np.abs(h))]
+    if data_type == "psi4":
+        h = second_time_derivative(h, t)
+    spin = np.linalg.norm(sim.metadata["remnant_dimensionless_spin"])
+    return t, h, float(sim.metadata["remnant_mass"]), float(spin)
+
+
+def second_time_derivative(h, t):
+    """d^2h/dt^2 by repeated np.gradient (strain to psi4)."""
+    return np.gradient(np.gradient(h, t, edge_order=2), t, edge_order=2)
+
+
+def _savgol_derivative(y, x, deriv, window_length=501, polyorder=3):
+    """Savitzky-Golay derivative of complex, uniformly sampled data."""
+    window_length = min(window_length, len(x) - (1 - len(x) % 2))
+    window_length -= 1 - window_length % 2
+    delta = float(np.median(np.diff(x)))
+    kw = dict(window_length=window_length, polyorder=polyorder, deriv=deriv, delta=delta, mode="interp")
+    return savgol_filter(y.real, **kw) + 1j * savgol_filter(y.imag, **kw)
+
+
+def convert_analytical_to_psi4(A, tau):
+    """Strain amplitudes to psi4: A'' - 2i om A' - om^2 A, (2, n+1, N) layout."""
+    out = A.copy()
+    for p, sign in enumerate((1, -1)):
+        for n, omega in enumerate(_branch_frequencies(A.shape[1] - 1, sign)):
+            a = A[p, n]
+            out[p, n] = _savgol_derivative(a, tau, 2) - 2j * omega * _savgol_derivative(a, tau, 1) - omega**2 * a
+    return out
+
+
+# ── Mismatch of fixed-amplitude models ────────────────────────────────────────
+
+def _model_mismatch_sweep(t, data, model, t0_array, T):
+    """Mismatch of a fixed model against ``data`` over each window [t0, t0 + T)."""
+    out = np.empty(len(t0_array))
     for i, t0 in enumerate(t0_array):
-        window = (t >= t0) & (t < T+t0)
-        if not np.any(window):
-            raise ValueError(
-                f"analytical_constant_amplitude_mismatch_sweep: no data samples in "
-                f"the window [{t0}, {t0+T}) at t0={t0} (data spans "
-                f"[{t[0]}, {t[-1]}]) — t0_array/T extend past the available data."
-            )
-        model = np.zeros(int(np.count_nonzero(window)), dtype=complex)
-        for key in phases:
-            model += A_at_t0[key][i] * phases[key][window]
-        mm[i] = mismatch(t[window], model, data[window])
-    return mm
+        w = (t >= t0) & (t < t0 + T)
+        out[i] = mismatch(t[w], model[w], data[w])
+    return out
+
+
+def table_constant_mismatch_sweep(t, data, t0_array, A_const, modes, T):
+    """Mismatch vs t0 of sum_n A_const,n e^{-i w_n t} (peak frame, fixed amplitudes)."""
+    model = sum(A_const[0 if sign == 1 else 1, n] * np.exp(-1j * omega * t)
+                for (_, _, n, sign), omega in zip(modes, qnm_frequencies(modes)))
+    return _model_mismatch_sweep(t, data, model, t0_array, T)
+
+
+def analytical_dynamical_mismatch_sweep(t, data, t0_array, amp_data, meta, modes, T):
+    """Mismatch vs t0 of the analytical model restricted to ``modes``, with its true time-dependent amplitudes.
+
+    ``t`` must lie within the analytical range (t <= T_END_SAFE).
+    """
+    if t[-1] > T_END_SAFE:
+        raise ValueError(f"data run to t={t[-1]:.1f}M, past the analytical range T_END_SAFE={T_END_SAFE}M")
+    t_ana, h_modes = get_analytical_h22np(amp_data, meta, n_max=max(n for (_, _, n, _) in modes))
+    h_ana = sum(h_modes[0 if sign == 1 else 1, n] for (_, _, n, sign) in modes)
+    model = np.interp(t, t_ana, h_ana.real) + 1j * np.interp(t, t_ana, h_ana.imag)
+    return _model_mismatch_sweep(t, data, model, t0_array, T)
+
+
+# ── Kerr comparison (Fig. 7): constant amplitudes of a quasi-circular inspiral ─
+
+# C_22n at u = 0 (n = 0, 1, 2, prograde, a = 0.692; private table converted from kerr_const_amps.txt), with the light
+# ring at u = KERR_QC_U_LR. KERR_LR_DELTA places that light ring at Teukode t = -KERR_LR_DELTA (in the
+# t_shift = 6 frame), from matching the Teukode h22 to the full waveform of Della Rocca et al. (arXiv:2512.07959).
+KERR_QC_AMPS  = f"{PRIVATE_DATA}/kerr_const_amps.csv"
+KERR_QC_U_LR  = -5.01251
+KERR_LR_DELTA = -7.58
+
+
+def kerr_constant_amplitudes(chif, Mf=1.0, delta=KERR_LR_DELTA, path=KERR_QC_AMPS):
+    """Decay-corrected |C_n| / |C_0| at Teukode t = 0 for n = 0, 1, 2 (prograde).
+
+    h = sum_n C_n e^{-i w_n u} with u = t + U_LR + delta, so each amplitude at t = 0 is |C_n| e^{Im(w_n)(U_LR + delta)}.
+    """
+    d = np.genfromtxt(path, delimiter=",", names=True, skip_header=2)
+    d = d[np.argsort(d["n"])]
+    C = d["C_re"] + 1j * d["C_im"]
+    omega = qnm_frequencies([(2, 2, n, 1) for n in range(len(C))], chif, Mf)
+    return np.abs(C / C[0]) * np.exp((omega.imag - omega[0].imag) * (KERR_QC_U_LR + delta))

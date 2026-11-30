@@ -1,6 +1,6 @@
 """Shared figure helpers; importing applies the stylesheet.
 
-Linestyles: solid = analytical, dashed = fit to analytical data, dotted = fit to RWZ data.
+Linestyles: solid = analytical amplitudes, dashed = fit to analytical data, dotted = fit to RWZ data (cases.Case.fit_ls).
 """
 
 import os
@@ -10,19 +10,11 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.ticker import LogLocator, NullLocator
 
-from core import peak_frame_times
+from core import peak_frame_times, qnm_frequencies
 from plot_config import PlotConfig
 
 config = PlotConfig()
 config.apply_style()
-
-LS_FIT_ANALYTICAL = "--"
-LS_FIT_PERTURBATIVE = ":"
-
-
-def fit_linestyle(use_rwz):
-    return LS_FIT_PERTURBATIVE if use_rwz else LS_FIT_ANALYTICAL
-
 
 def overtone_groups(n_max):
     """Split overtones 0..n_max into a low and a high half."""
@@ -30,11 +22,19 @@ def overtone_groups(n_max):
     return [list(range(mid)), list(range(mid, n_max + 1))]
 
 
-def mark_times(ax, meta, **kw):
-    """Vertical dotted lines at the light-ring and bounce times."""
+TIME_MARKER_STYLE = dict(ls="-", lw=1.5, alpha=0.5)   # vertical time-marker lines
+
+
+def mark_times(ax, meta, peak=False, stable=False, **kw):
+    """Vertical lines at the light-ring and bounce times, optionally the peak and t_stable."""
     times = peak_frame_times(meta)
-    ax.axvline(times["t_lr"], color=config.color_lr, ls=":", **kw)
-    ax.axvline(times["t_bounce"], color=config.color_bounce, ls=":", **kw)
+    style = {**TIME_MARKER_STYLE, **kw}
+    ax.axvline(times["t_lr"], color=config.color_lr, **style)
+    ax.axvline(times["t_bounce"], color=config.color_bounce, **style)
+    if peak:
+        ax.axvline(times["t_peak"], color=config.color_peak, **style)
+    if stable:
+        ax.axvline(times["t_stable"], color=config.color_stable, **style)
 
 
 CONST_MARKER, CONST_MARKER_SIZE, CONST_MARKER_X = "<", 5.0, 0.985   # x in axes fraction
@@ -62,26 +62,48 @@ def lambda_label(lam):
     return rf"$\lambda^2=10^{{{exponent:.1f}}}$"
 
 
+GRID_HEIGHT, GRID_TOP, GRID_BOTTOM, GRID_HSPACE = 1.7, 0.93, 0.10, 0.1   # amplitude_grid layout
+
+
+def single_column(nrows=2, top_in=0.04, bottom_in=0.17, left=0.17, right=0.94, hspace=0.08):
+    """Column-width figure of ``nrows`` stacked panels, each as tall as an :func:`amplitude_grid` panel.
+
+    ``top_in``/``bottom_in`` are margins in units of config.fig_height.
+    """
+    ax_h = config.fig_height * GRID_HEIGHT * (GRID_TOP - GRID_BOTTOM) / (2 + GRID_HSPACE)
+    top, bottom = top_in * config.fig_height, bottom_in * config.fig_height
+    fig_h = top + bottom + (nrows + hspace * (nrows - 1)) * ax_h
+    fig, axes = plt.subplots(nrows, 1, figsize=(config.fig_width, fig_h), sharex=True, gridspec_kw={"hspace": hspace})
+    fig.set_layout_engine("none")
+    fig.subplots_adjust(left=left, right=right, top=1 - top / fig_h, bottom=bottom / fig_h)
+    axes[-1].set_xlabel(r"$t_0$ [$M$]")
+    return fig, axes
+
+
 def amplitude_grid(n_max, row_labels=("Co-rotating", "Counter-rotating"),
-                   ylabel="Amplitude", height=1.7):
-    """2x2 grid: rows co-/counter-rotating, columns low/high overtones. Returns (fig, axes, n_groups)."""
+                   ylabel="Amplitude", height=GRID_HEIGHT, sharey="row"):
+    """2x2 grid: rows co-/counter-rotating, columns low/high overtones. Returns (fig, axes, n_groups).
+
+    ``sharey=False`` gives each column its own y-axis (right-column tick labels shown).
+    """
     n_groups = overtone_groups(n_max)
     fig, axes = plt.subplots(
         2, 2,
         figsize=(config.fig_width_2, config.fig_height * height),
         sharex="col",
-        sharey="row",
-        gridspec_kw={"hspace": 0.1, "wspace": 0.04},
+        sharey=sharey,
+        gridspec_kw={"hspace": GRID_HSPACE, "wspace": 0.04 if sharey else 0.15},
     )
     fig.set_layout_engine("none")
-    fig.subplots_adjust(left=0.16, right=0.97, top=0.93, bottom=0.10)
+    fig.subplots_adjust(left=0.16, right=0.97, top=GRID_TOP, bottom=GRID_BOTTOM)
 
     for row, label in enumerate(row_labels):
         axes[row, 0].set_ylabel(f"{label}\n{ylabel}")
-        axes[row, 1].tick_params(labelleft=False)
+        if sharey:
+            axes[row, 1].tick_params(labelleft=False)
     for col, group in enumerate(n_groups):
         axes[0, col].tick_params(labelbottom=False)
-        axes[0, col].set_title(rf"$n = {group[0]}$--${group[-1]}$")
+        axes[0, col].set_title(rf"$n = {group[0]}$" if len(group) == 1 else rf"$n = {group[0]}$--${group[-1]}$")
         axes[1, col].set_xlabel(r"$t_0$ [$M$]")
     return fig, axes, n_groups
 
@@ -108,9 +130,11 @@ def overtone_stack(n_max, ncols=2, width_ratios=None, **adjust):
 
 
 def log_ylim(arrays, pad_frac=0.0):
-    """(ymin, ymax) spanning ``arrays``, padded by ``pad_frac`` of the log range (min one decade)."""
-    lo = np.log10(min(np.min(a) for a in arrays))
-    hi = np.log10(max(np.max(a) for a in arrays))
+    """(ymin, ymax) spanning the finite, positive values of ``arrays``, padded by ``pad_frac`` of the log range
+    (min one decade)."""
+    values = np.concatenate([np.ravel(np.abs(a)) for a in arrays])
+    values = values[np.isfinite(values) & (values > 0)]
+    lo, hi = np.log10(values.min()), np.log10(values.max())
     pad = pad_frac * max(hi - lo, 1.0)
     return 10 ** (lo - pad), 10 ** (hi + pad)
 
@@ -142,6 +166,9 @@ def plot_sweep_stack(t0_array, C_norm_list, labels, t_td, A_td, meta, modes, n_m
                     ax.semilogy(t0_array, C_norm[:, col_idx], color=color, ls="--", lw=0.6)
             mark_times(ax, meta, lw=0.5)
             ax.set_xlim(*xlim)
+            if col == 0:   # drop the last tick so it does not run into the right column's first
+                ticks = [x for x in ax.get_xticks() if xlim[0] <= x <= xlim[1]]
+                ax.set_xticks(ticks[:-1])
             ax.set_ylim(*row_ylim)
             ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=4))
             ax.text(0.06, 0.94, rf"$n={n}$", transform=ax.transAxes, va="top", ha="left")
@@ -165,9 +192,11 @@ def plot_sweep_stack(t0_array, C_norm_list, labels, t_td, A_td, meta, modes, n_m
     return fig
 
 
-def save(fig, name, **kw):
-    """Save to figs/<name>.pdf, with no minor ticks on log axes."""
-    for ax in fig.axes:
+def save(fig, name, case=None, **kw):
+    """Save to figs/<name>.pdf (figs/<name>_<variant>.pdf for a cases.Case), with no minor ticks on log axes."""
+    if case is not None:
+        name = f"{name}_{case.key}"
+    for ax in fig.axes + [child for ax in fig.axes for child in ax.child_axes]:
         for axis in (ax.xaxis, ax.yaxis):
             if axis.get_scale() == "log":
                 axis.set_minor_locator(NullLocator())
@@ -176,3 +205,79 @@ def save(fig, name, **kw):
     fig.savefig(path, dpi=300, **kw)
     print(f"Saved {path}")
     return path
+
+
+LOW_Y_LIM = (1e-2, 1e6)   # shared y range of the single-column low-overtone figures (03_, 05_)
+LOW_LW = 0.65
+
+
+def low_overtone_column(case, n_max, t0_array, fits, bands=None, x_lim=(-10.0, 39.0), y_lim=LOW_Y_LIM,
+                        decay_corrected=True):
+    """Single-column figure (co-/counter-rotating) of overtones n <= n_max: analytical |A(t)|, fitted |C(t0)|
+    (``fits[(n, sign)]``), optional shaded ``bands = (low, high)`` dicts of the same shape, and constant arrows.
+
+    ``decay_corrected=False`` draws every amplitude as it sits in the waveform at that time, |A| e^{Im(w) t} (fits at
+    t = t0), with the late-time constants as thin decaying lines instead of arrows; ``y_lim=None`` then auto-scales."""
+    t_td, A_td = case.amplitudes(n_max)
+    A_const = case.constants(n_max)
+    in_range = (t_td >= x_lim[0]) & (t_td <= x_lim[1])
+    t_in = t_td[in_range]
+    gamma = {(n, sign): qnm_frequencies([(2, 2, n, sign)])[0].imag for n in range(n_max + 1) for sign in (1, -1)}
+    decay = (lambda n, sign, t: 1.0) if decay_corrected else (lambda n, sign, t: np.exp(gamma[(n, sign)] * t))
+    fig, axes = single_column()
+    for row, (ax, sign, label) in enumerate(zip(axes, (1, -1), ("Co-rotating", "Counter-rotating"))):
+        curves = []
+        for n in range(n_max + 1):
+            color = config.colors[n]
+            A_n = np.abs(A_td[row, n])[in_range] * decay(n, sign, t_in)
+            ax.semilogy(t_in, A_n, color=color, lw=LOW_LW, label=rf"$n={n}$")
+            if bands is not None:
+                ax.fill_between(t0_array, bands[0][(n, sign)] * decay(n, sign, t0_array),
+                                bands[1][(n, sign)] * decay(n, sign, t0_array), color=color, alpha=0.25, lw=0)
+            ax.semilogy(t0_array, fits[(n, sign)] * decay(n, sign, t0_array), color=color, lw=LOW_LW, ls=case.fit_ls)
+            if not decay_corrected and np.isfinite(A_const[row, n]):
+                ax.semilogy(t_in, abs(A_const[row, n]) * decay(n, sign, t_in), color=color, lw=0.4, ls="-.",
+                            alpha=0.7)
+            curves.append(A_n)
+        if decay_corrected:
+            mark_constants(ax, A_const[row], [config.colors[n] for n in range(n_max + 1)])
+        mark_times(ax, case.meta, stable=True)
+        ax.set_xlim(*x_lim)
+        ax.set_ylim(*(y_lim if y_lim is not None else log_ylim(curves, 0.08)))
+        ax.set_ylabel(f"{label}\nAmplitude")
+    axes[0].add_artist(axes[0].legend(loc="upper left" if decay_corrected else "lower left", fontsize=7, ncol=2,
+                                      handlelength=1.5, labelspacing=0.3, columnspacing=0.8))
+    const_handle = (constant_marker_handle() if decay_corrected else
+                    Line2D([0], [0], color="k", lw=0.4, ls="-.", label=r"$|\hat{A}_{\rm const}|$"))
+    style = dict(loc="lower right", ncol=3) if decay_corrected else dict(loc="lower left", ncol=1)
+    (axes[0] if decay_corrected else axes[1]).legend(
+        handles=[Line2D([0], [0], color="k", lw=LOW_LW, label=r"$|\hat{A}(t)|$"),
+                 Line2D([0], [0], color="k", lw=LOW_LW, ls=case.fit_ls, label=r"$|\hat{C}(t_0)|$"),
+                 const_handle],
+        fontsize=7, columnspacing=0.8, handlelength=1.5, handletextpad=0.4, borderaxespad=0.2, **style)
+    fig.align_ylabels(axes)
+    return fig
+
+
+def comparison_column(case, n_max, t0_array, fits, faint, label, faint_label, y_lims, faint_alpha=0.5):
+    """low_overtone_column with a second set of fits (``faint``, drawn at ``faint_alpha``) for comparison, the n =
+    legend in one column (top panel, upper left) and a ``label`` / ``faint_label`` legend in the bottom panel."""
+    from matplotlib.legend import Legend
+    fig = low_overtone_column(case, n_max, t0_array, fits)
+    ax0, ax1 = fig.axes[:2]
+    for ax, sign, lim in zip((ax0, ax1), (1, -1), y_lims):
+        for n in range(n_max + 1):
+            ax.semilogy(t0_array, faint[(n, sign)], color=config.colors[n], lw=LOW_LW, ls=case.fit_ls,
+                        alpha=faint_alpha)
+        ax.set_ylim(*lim)
+    for child in ax0.get_children():   # replace the two-column n = legend
+        if isinstance(child, Legend) and child is not ax0.get_legend():
+            child.remove()
+    style = ax0.get_legend()
+    ax0.add_artist(ax0.legend(loc="upper left", fontsize=7, handlelength=1.5, labelspacing=0.3))
+    ax0.add_artist(style)
+    ax1.legend(handles=[Line2D([0], [0], color="k", lw=LOW_LW, ls=case.fit_ls, label=label),
+                        Line2D([0], [0], color="k", lw=LOW_LW, ls=case.fit_ls, alpha=faint_alpha,
+                               label=faint_label)],
+               fontsize=7, loc="upper left", handlelength=1.5, labelspacing=0.3)
+    return fig
