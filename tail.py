@@ -65,7 +65,7 @@ def despike(t, h, spans):
 
 
 def fit_exp_tail(t, h, omegas, rates=np.geomspace(1e-3, 1.0, 14), t_on=5.66, t_b=450.0, glitch=GLITCH,
-                 taper_start=-70.0, envelope=None):
+                 taper_start=-70.0, envelope=None, basis=None, t_a=None):
     """Non-QNM part of h as a discretised branch cut, sum_k c_k e^{-s_k t} (real decay rates ``rates``), fitted
     through the rational filter on [t_on + 2, t_b] and switched on smoothly at ``t_on``.
 
@@ -73,14 +73,17 @@ def fit_exp_tail(t, h, omegas, rates=np.geomspace(1e-3, 1.0, 14), t_on=5.66, t_b
     basis is very ill-conditioned (only the summed tail is meaningful, not the c_k). Needs data that run well past
     t_b (no end taper). ``glitch``: one (start, end) interval or a list of them, excluded from the fit.
     Weights: relative, 1/|F[h]|, or with ``envelope`` [M] 1/(running maximum of |F[h]| over that window), which
-    stays finite where the filtered data cross zero (e.g. the news). Returns (tail(t), relative rms of the fit).
+    stays finite where the filtered data cross zero (e.g. the news). ``basis``: functions sampled on t that replace the
+    exponentials (e.g. power laws); ``t_a``: start of the fit, default t_on + 2. Returns (tail(t), relative rms of the fit).
     """
     from scipy.ndimage import maximum_filter1d
     y = rational_filter(t, h * smooth_step(t, taper_start, 5.0), omegas)
     on = smooth_step(t, t_on, 2.0)
-    basis = np.array([on * np.exp(-s * np.clip(t, -50.0, None)) for s in rates])
+    if basis is None:
+        basis = [np.exp(-s * np.clip(t, -50.0, None)) for s in rates]
+    basis = on * np.array(basis)
     filtered_basis = np.array([rational_filter(t, b, omegas) for b in basis])
-    m = (t >= t_on + 2.0) & (t <= t_b)
+    m = (t >= (t_on + 2.0 if t_a is None else t_a)) & (t <= t_b)
     for a, b in ([] if glitch is None else [glitch] if np.ndim(glitch) == 1 else glitch):
         m &= ~((t > a) & (t < b))
     scale = np.abs(y) if envelope is None else maximum_filter1d(np.abs(y), size=int(envelope / (t[1] - t[0])) | 1)

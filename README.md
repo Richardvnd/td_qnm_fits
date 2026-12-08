@@ -76,7 +76,7 @@ Most figures are made for four data sets, with the variant as the last part of t
 | `04_mismatch.py` | all | Mismatch vs t0: dynamical, constant and least-squares models. |
 | `05_redshift_term.py` | all | Fits with an extra redshift term e^{-t/4M}, n ≤ 3 (same layout as `03_`, also `_nodecay`). |
 | `06_waveform_pieces.py` | all | Constant-amplitude and redshift pieces of the waveform. |
-| `07_kerr_NR.py` | — | NR (`SXS:BBH:0305`) vs Teukode (Kerr, a=0.6921) amplitudes. |
+| `07_kerr_NR.py` | — | NR (`SXS:BBH:0305`) vs Teukode (Kerr, a=0.6921) amplitudes. Optional argument `retro` (retrograde modes added back, second panel) or `retro_420_520` (also (4,2,0), (5,2,0)). |
 | `08_radial_NR.py` | — | Radial infall: analytical amplitudes vs n ≤ 2 news fits (C_h = C_news/|ω|) to RWZ minus its tail and NR (`SXS:BBH:3991`) minus the transferred RWZ tail (style of `07_`; no ridge). |
 | `09_amplitudes_reg.py` | all | Least-squares amplitudes for a range of ridge strengths λ². |
 | `10_picard.py` | all | Discrete Picard plot of the fit at t0 = 20M. |
@@ -87,6 +87,7 @@ Most figures are made for four data sets, with the variant as the last part of t
 | `15_const_fit.py` | `ca`, `ra` | Fits to the constant-amplitude control waveform (`--raw`: without decay correction). |
 | `16_redshift_tail.py` | `ca`, `qp` | n ≤ 2 fits with/without the non-QNM correction: an extra e^{-t/4M} term (`ca`), or subtraction of the RWZ branch-cut exponential tail, fitted through the rational QNM filter (`tail.fit_exp_tail`) (`qp`). |
 | `17_radial_tail.py` | ra, rp | Radial infall, co-rotating, n ≤ 2, news fits: analytical with/without e^{-t/4M} (ra); RWZ with/without tail removal (rp) (branch-cut exponential tail fitted through the rational filter, `tail.fit_exp_tail`). |
+| `18_tail_filter.py` | `ca`, `qp` | The waveform, its rational-filtered version, the tail model (filtered and unfiltered) and the filtered residual after subtracting the tail (`qp`: exponential tail, and `power_qp`: power law fitted from 60M and extrapolated back); waveform and filtered waveform only (`ca`), and the same for the constant table amplitudes (`const_ca`). |
 
 Shared code lives in `core.py` (data loading and the analytical model), `cases.py` (the four
 variants, command line and result cache), `fitting.py` (least-squares fits), `bayesian.py`

@@ -310,21 +310,25 @@ def analytical_dynamical_mismatch_sweep(t, data, t0_array, amp_data, meta, modes
 
 # ── Kerr comparison (Fig. 7): constant amplitudes of a quasi-circular inspiral ─
 
-# C_22n at u = 0 (n = 0, 1, 2, prograde, a = 0.692; private table converted from kerr_const_amps.txt), with the light
-# ring at u = KERR_QC_U_LR. KERR_LR_DELTA places that light ring at Teukode t = -KERR_LR_DELTA (in the
-# t_shift = 6 frame), from matching the Teukode h22 to the full waveform of Della Rocca et al. (arXiv:2512.07959).
+# C_lmn at u = 0 (a = 0.692; private table converted from kerr_const_amps.txt): (2,2,0-2), (3-5,2,0) and the
+# counter-rotating (2,-2,0-2), with the light ring at u = KERR_QC_U_LR. KERR_LR_DELTA places that light ring at
+# Teukode t = -KERR_LR_DELTA (in the t_shift = 6 frame), from matching the Teukode h22 to the full waveform of
+# Della Rocca et al. (arXiv:2512.07959).
 KERR_QC_AMPS  = f"{PRIVATE_DATA}/kerr_const_amps.csv"
 KERR_QC_U_LR  = -5.01251
 KERR_LR_DELTA = -7.58
 
 
-def kerr_constant_amplitudes(chif, Mf=1.0, delta=KERR_LR_DELTA, path=KERR_QC_AMPS):
-    """Decay-corrected |C_n| / |C_0| at Teukode t = 0 for n = 0, 1, 2 (prograde).
+def kerr_constant_amplitudes(Mf=1.0, delta=KERR_LR_DELTA, path=KERR_QC_AMPS):
+    """{(l, m, n, sign): decay-corrected |C| / |C_220+|} at Teukode t = 0.
 
-    h = sum_n C_n e^{-i w_n u} with u = t + U_LR + delta, so each amplitude at t = 0 is |C_n| e^{Im(w_n)(U_LR + delta)}.
+    h = sum C e^{-i w u} with u = t + U_LR + delta, so each amplitude at t = 0 is |C| e^{Im(w)(U_LR + delta)}.
+    Table rows with m < 0 are counter-rotating modes of the |m| harmonic: by equatorial symmetry they enter it with
+    amplitude C* and frequency -w*, so they are keyed (l, |m|, n, -1) with |C| and Im w unchanged.
     """
-    d = np.genfromtxt(path, delimiter=",", names=True, skip_header=2)
-    d = d[np.argsort(d["n"])]
-    C = d["C_re"] + 1j * d["C_im"]
-    omega = qnm_frequencies([(2, 2, n, 1) for n in range(len(C))], chif, Mf)
-    return np.abs(C / C[0]) * np.exp((omega.imag - omega[0].imag) * (KERR_QC_U_LR + delta))
+    d = np.genfromtxt(path, delimiter=",", names=True, comments=None,
+                      skip_header=sum(1 for line in open(path) if line.startswith("#")))
+    log_amp = {(int(r["l"]), abs(int(r["m"])), int(r["n"]), 1 if r["m"] > 0 else -1):
+               np.log(np.hypot(r["C_re"], r["C_im"])) + r["omega_im"] / Mf * (KERR_QC_U_LR + delta) for r in d}
+    ref = log_amp[(2, 2, 0, 1)]
+    return {mode: np.exp(v - ref) for mode, v in log_amp.items()}
